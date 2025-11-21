@@ -14,44 +14,46 @@ L'utilisateur demande d'extraire une facture.
 Je dois vérifier le montant... C'est 500 euros.
 Le format demandé est JSON.
 </think>
-Si vous connectez directement cette réponse à un nœud N8N qui attend un JSON strict, le workflow plante (JSON Parse Error). De plus, le modèle ajoute souvent des blocs Markdown (```json ... ```) qui nécessitent un nettoyage manuel.
+```
 
-2. La Solution Hybride : Le "Schema Enforcer" .NET
-Le No-Code (N8N) n'est pas conçu pour effectuer des nettoyages de texte complexes (Regex avancées) de manière performante et maintenable. C'est le rôle du Code (.NET).
+Si vous connectez directement cette réponse à un nœud N8N qui attend un JSON strict, **le workflow plante** (`JSON Parse Error`). De plus, le modèle ajoute souvent des blocs Markdown qui nécessitent un nettoyage manuel.
 
-Nous plaçons une API .NET intermédiaire qui agit comme un filtre sanitaire :
+### 2. La Solution Hybride : Le "Schema Enforcer" .NET
 
-N8N envoie la consigne (Prompt) à notre API .NET.
+Le No-Code (N8N) n'est pas conçu pour effectuer des nettoyages de texte complexes (Regex avancées) de manière performante et maintenable. **C'est le rôle du Code (.NET).**
 
-.NET appelle DeepSeek R1.
+Nous plaçons une API .NET intermédiaire qui agit comme un **filtre sanitaire** :
 
-.NET nettoie la réponse (suppression des balises <think>, nettoyage du Markdown).
+1.  **N8N** envoie la consigne (Prompt) à notre API .NET.
+2.  **.NET** appelle DeepSeek R1.
+3.  **.NET** nettoie la réponse (suppression des balises `<think>`, nettoyage du Markdown).
+4.  **.NET** valide que le résultat est bien un JSON valide.
+5.  **N8N** reçoit uniquement le JSON propre et exploitable.
 
-.NET valide que le résultat est bien un JSON valide.
+### 3. La Stack Technique
 
-N8N reçoit uniquement le JSON propre et exploitable.
+* **Orchestrateur :** N8N (v1.x)
+* **Gardien :** .NET 8 (Minimal API)
+* **IA :** DeepSeek R1 (via une API rapide comme Groq, OpenRouter ou Ollama localement).
 
-3. La Stack Technique
-Orchestrateur : N8N (v1.x)
+---
 
-Gardien : .NET 8 (Minimal API)
+### 4. Les Actifs (Code Source)
 
-IA : DeepSeek R1 (via une API rapide comme Groq, OpenRouter ou Ollama localement).
+#### Partie A : Le Gardien (.NET Minimal API)
 
-4. Les Actifs (Code Source)
-Partie A : Le Gardien (.NET Minimal API)
 Créez le projet :
 
-Bash
-
+```bash
 dotnet new webapi -minimal -n DeepSeekGuard
 dotnet user-secrets init
 # Remplacez par votre clé API (Groq ou autre)
 dotnet user-secrets set "DeepSeek:ApiKey" "gsk_..."
-Le Code (Program.cs) :
+```
 
-C#
+**Le Code (`Program.cs`) :**
 
+```csharp
 using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Net.Http.Headers;
@@ -73,7 +75,6 @@ app.MapPost("/api/ask-r1", async (PromptRequest request, IHttpClientFactory clie
     var client = clientFactory.CreateClient();
     
     // 2. Configuration de la requête vers le fournisseur IA (ici Groq pour l'exemple)
-    // Note : DeepSeek R1 est disponible via plusieurs providers.
     var requestBody = new
     {
         model = "deepseek-r1-distill-llama-70b", 
@@ -93,8 +94,7 @@ app.MapPost("/api/ask-r1", async (PromptRequest request, IHttpClientFactory clie
 
     var jsonResponse = await response.Content.ReadFromJsonAsync<JsonElement>();
     
-    // Extraction du contenu brut (qui contient souvent les balises <think>)
-    // Note : Adaptez le parsing selon la structure de réponse de votre provider
+    // Extraction du contenu brut
     var rawContent = jsonResponse.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
 
     if (string.IsNullOrEmpty(rawContent)) return Results.Problem("L'IA a renvoyé une réponse vide.");
@@ -106,7 +106,7 @@ app.MapPost("/api/ask-r1", async (PromptRequest request, IHttpClientFactory clie
     // Étape A : Supprimer le processus de pensée (<think>...</think>)
     var cleanContent = Regex.Replace(rawContent, @"<think>.*?</think>", "", RegexOptions.Singleline).Trim();
 
-    // Étape B : Supprimer les blocs de code Markdown (```json ... ```)
+    // Étape B : Supprimer les blocs de code Markdown
     cleanContent = cleanContent.Replace("```json", "").Replace("```", "").Trim();
 
     // ---------------------------------------------------------
@@ -123,7 +123,7 @@ app.MapPost("/api/ask-r1", async (PromptRequest request, IHttpClientFactory clie
     }
     catch (JsonException)
     {
-        // Gestion d'erreur robuste : on explique pourquoi ça a échoué
+        // Gestion d'erreur robuste
         return Results.Problem("L'IA a généré un contenu qui n'est pas du JSON valide malgré le nettoyage.");
     }
 });
@@ -132,26 +132,28 @@ app.Run();
 
 // Contrat de données simple pour N8N
 record PromptRequest(string Prompt);
-Partie B : L'Orchestrateur (Workflow N8N)
-Configuration du nœud HTTP Request pour appeler notre Gardien.
+```
 
-Method : POST
+#### Partie B : L'Orchestrateur (Workflow N8N)
 
-URL : http://host.docker.internal:5000/api/ask-r1 (ou localhost)
+Configuration du nœud `HTTP Request` pour appeler notre Gardien.
 
-Body Content Type : JSON
+* **Method :** `POST`
+* **URL :** `http://host.docker.internal:5000/api/ask-r1` (ou localhost)
+* **Body Content Type :** `JSON`
+* **Body Parameters :**
+    * **Prompt :** *(Exemple)* "Extrais les entités nommées du texte suivant : 'Apple a racheté la startup AI-Gen pour 200 millions de dollars à San Francisco.' Réponds en JSON avec les clés : Organisation, Montant, Ville."
 
-Body Parameters :
+### 5. Conclusion : Pourquoi cette architecture ?
 
-Prompt : (Exemple) "Extrais les entités nommées du texte suivant : 'Apple a racheté la startup AI-Gen pour 200 millions de dollars à San Francisco.' Réponds en JSON avec les clés : Organisation, Montant, Ville."
-
-5. Conclusion : Pourquoi cette architecture ?
 Ce PoC prouve que pour utiliser des IA avancées en production, l'approche hybride est supérieure :
 
-Stabilité : N8N ne reçoit jamais de déchets (<think> tags). Il ne reçoit que du JSON valide ou une erreur standardisée HTTP 500.
+* **Stabilité :** N8N ne reçoit jamais de déchets (`<think>` tags). Il ne reçoit que du JSON valide ou une erreur standardisée HTTP 500.
+* **Flexibilité :** Vous pouvez changer de modèle (passer de DeepSeek à Llama 3 ou GPT-4) en modifiant uniquement le code .NET, sans toucher à vos workflows N8N.
 
-Flexibilité : Vous pouvez changer de modèle (passer de DeepSeek à Llama 3 ou GPT-4) en modifiant uniquement le code .NET, sans toucher à vos workflows N8N.
+---
 
-Rejoignez la discussion !
-
-Vous voulez voir d'autres cas d'usage Hybrides ? Rejoignez notre communauté d'experts "Hybrid CodeFlow AI" sur Discord.
+> **Rejoignez la discussion !**
+>
+> Vous voulez voir d'autres cas d'usage Hybrides ?
+> Rejoignez notre communauté d'experts **"Hybrid CodeFlow AI"** sur Discord.
